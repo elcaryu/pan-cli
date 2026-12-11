@@ -9,6 +9,7 @@
 
     Columns 4 and 5 are ignored. Existing groups, descriptions and other tags are preserved.
     Checks all targets in candidate config before writing. No commit or push.
+    This tool never creates missing addresses and never selects a write target by IP alone.
     Use a trusted HTTPS management hostname and run the script without dot-sourcing it.
 .PARAMETER CsvPath
     File name, relative path from the current PowerShell directory, or absolute path.
@@ -20,10 +21,17 @@
     Management hostname without https:// or /api/. Default mode is online preview.
 .PARAMETER Username
     Username to prefill in the credential prompt. Defaults to admin.
+.PARAMETER Diagnose
+    Read-only checks for every CSV row. Read the Shared tag and compare the exact
+    Shared address in candidate and running configurations. On unresolved candidate
+    targets read the Shared candidate address collection once to locate names by IP.
+    Does not search Device Groups. Cannot be combined with -Apply.
 .PARAMETER Apply
     Add and verify missing Shared tags in candidate configuration.
 .EXAMPLE
     .\panorama-cli.ps1 -f '.\address-sample_malicious.csv' -CheckCsv
+.EXAMPLE
+    .\panorama-cli.ps1 -Panorama panorama.example.com -f '.\address-sample_malicious.csv' -Diagnose
 .EXAMPLE
     .\panorama-cli.ps1 -Panorama panorama.example.com -f '.\address-sample_malicious.csv'
 .EXAMPLE
@@ -47,10 +55,14 @@ param(
     [Parameter(ParameterSetName='Online')]
     [switch]$Apply,
 
+    [Parameter(ParameterSetName='Online')]
+    [switch]$Diagnose,
+
     [Parameter(Mandatory=$true,ParameterSetName='Local')]
     [switch]$CheckCsv
 )
 $ErrorActionPreference = 'Stop'
+if ($Diagnose -and $Apply) { throw 'Run -Diagnose separately from -Apply.' }
 if ([string]::IsNullOrWhiteSpace($CsvPath) -or
     -not (Test-Path -LiteralPath $CsvPath -PathType Leaf)) {
     throw "CSV file not found. Check the path supplied with -f or -CsvPath. Input '$CsvPath'."
@@ -112,6 +124,11 @@ function Invoke-PanXml {
     }
     $root = $doc.SelectSingleNode('/response')
     if ($null -eq $root) { throw 'Unexpected response. Check the Panorama API endpoint.' }
+    # PAN-OS code 7 denotes an absent object. Only treat it as a lookup result for config reads.
+    if ($root.GetAttribute('status') -ceq 'error' -and $root.GetAttribute('code') -eq '7' -and
+        $Form['type'] -eq 'config' -and $Form['action'] -in @('get','show')) {
+        return ,$doc
+    }
     if ($root.GetAttribute('status') -cne 'success') {
         $msg = $doc.SelectSingleNode('/response/msg | /response/result/msg')
         $detail = if ($null -ne $msg) { $msg.InnerText } else { 'No additional message.' }
@@ -120,28 +137,159 @@ function Invoke-PanXml {
     return ,$doc
 }
 
+function Read-PanEntry {
+    param(
+        [ValidateSet('tag','address')][string]$Kind,
+        [string]$EntryName,
+        [ValidateSet('get','show')][string]$Action = 'get'
+    )
+    $path = "/config/shared/$Kind/entry[@name='$EntryName']"
+    $doc = Invoke-PanXml -Form @{ type='config'; action=$Action; xpath=$path } -Headers $apiHeaders
+    $root = $doc.SelectSingleNode('/response')
+    $code = $root.GetAttribute('code')
+    $resultNode = $doc.SelectSingleNode('/response/result')
+    $state = 'UNEXPECTED'
+    $entry = $null
+    $shape = 'no-result'
+    $count = 0
+    if ($root.GetAttribute('status') -ceq 'error' -and $code -eq '7') {
+        $state = 'NO-ENTRY'
+    } elseif ($null -ne $resultNode) {
+        # Accept only the requested scope and object kind, never arbitrary nested entries.
+        $select = "./entry | ./$Kind/entry | ./shared/$Kind/entry | ./config/shared/$Kind/entry"
+        $nodes = $resultNode.SelectNodes($select)
+        $count = $nodes.Count
+        $first = $resultNode.SelectSingleNode('./*')
+        $shape = if ($null -eq $first) { 'empty' } else { $first.LocalName }
+        if ($count -eq 1) {
+            $candidate = $nodes.Item(0)
+            if ($candidate.GetAttribute('name') -ceq $EntryName) {
+                $entry = $candidate
+                $state = 'EXACT'
+            } else {
+                $state = 'NAME-MISMATCH'
+            }
+        } elseif ($count -gt 1) {
+            $state = 'MULTIPLE'
+        } elseif ($null -eq $first -or ($first.LocalName -ceq $Kind -and
+                $null -eq $first.SelectSingleNode('./*'))) {
+            $state = 'NO-ENTRY'
+        }
+    }
+    [pscustomobject]@{
+        State=$state
+        Entry=$entry
+        Info="apiCode=$code result=$shape entries=$count"
+    }
+}
+
 function Get-SharedEntry {
     param([ValidateSet('tag','address')][string]$Kind, [string]$EntryName)
-    $path = "/config/shared/$Kind/entry[@name='$EntryName']"
-    $doc = Invoke-PanXml -Form @{ type='config'; action='get'; xpath=$path } -Headers $apiHeaders
-    $entries = $doc.SelectNodes('/response/result/entry')
-    if ($entries.Count -ne 1 -or $entries[0].GetAttribute('name') -cne $EntryName) {
-        throw "Shared $Kind '$EntryName' was not found with this exact spelling in candidate config."
+    $read = Read-PanEntry -Kind $Kind -EntryName $EntryName
+    if ($read.State -ne 'EXACT') {
+        throw "[$($read.State)] Shared $Kind '$EntryName' in candidate config. $($read.Info). Run -Diagnose without -Apply."
     }
-    return ,$entries[0]
+    return ,($read.Entry)
+}
+
+function Get-HostValue {
+    param([System.Xml.XmlElement]$Entry)
+    $node = $Entry.SelectSingleNode('./ip-netmask')
+    if ($null -eq $node) { return '' }
+    return ($node.InnerText.Trim() -replace '/32$','')
+}
+
+function Show-PanDiagnosis {
+    param([object[]]$Targets)
+    # Diagnostic runs are read-only. Only print matches for CSV targets, never raw responses.
+    $lookForIp = @{}
+    $lookForName = @{}
+    $seenTag = @{}
+    foreach ($target in $Targets) {
+        $targetName = $target.ObjectName
+        $targetTag = $target.TagName
+        if (-not $seenTag.ContainsKey($targetTag)) {
+            try {
+                $t = Read-PanEntry -Kind tag -EntryName $targetTag -Action get
+                Write-Host "[TAG][$($t.State)] Shared '$targetTag' | $($t.Info)"
+                $seenTag[$targetTag] = $true
+            } catch {
+                Write-Warning "[TAG][ERROR] Shared '$targetTag' | $($_.Exception.Message)"
+            }
+        }
+        foreach ($actionName in @('get','show')) {
+            $label = if ($actionName -eq 'get') { 'CANDIDATE' } else { 'RUNNING' }
+            try {
+                $read = Read-PanEntry -Kind address -EntryName $targetName -Action $actionName
+                if ($read.State -ne 'EXACT') {
+                    Write-Host "[$label][$($read.State)] '$targetName' | $($read.Info)"
+                    if ($actionName -eq 'get') {
+                        $lookForIp[$target.Ip] = $true
+                        $lookForName[$targetName] = $true
+                    }
+                    continue
+                }
+                $actual = Get-HostValue -Entry $read.Entry
+                if ($actual -cne $target.Ip) {
+                    if (-not $actual) { $actual = 'not an ip-netmask object' }
+                    Write-Host "[$label][IP-MISMATCH] '$targetName' | expected=$($target.Ip) actual=$actual"
+                    if ($actionName -eq 'get') { $lookForIp[$target.Ip] = $true }
+                    continue
+                }
+                $hasTag = $false
+                foreach ($m in $read.Entry.SelectNodes('./tag/member')) {
+                    if ($m.InnerText -ieq $targetTag) { $hasTag = $true }
+                }
+                Write-Host "[$label][MATCH] '$targetName' | IP=$actual tag='$targetTag' present=$hasTag | $($read.Info)"
+            } catch {
+                Write-Warning "[$label][ERROR] '$targetName' | $($_.Exception.Message)"
+            }
+        }
+    }
+    if ($lookForIp.Count -gt 0) {
+        # One candidate Shared address collection read, only for unresolved rows during -Diagnose.
+        # Do not infer or write a target from an IP match.
+        try {
+            $listDoc = Invoke-PanXml -Form @{type='config'; action='get'; xpath='/config/shared/address'} -Headers $apiHeaders
+            $items = $listDoc.SelectNodes('/response/result/address/entry | /response/result/entry | /response/result/shared/address/entry | /response/result/config/shared/address/entry')
+            if ($items.Count -eq 0) {
+                Write-Warning '[SHARED-LIST][NO-DATA] No readable entries. Check address visibility and Location in Panorama.'
+            } else {
+                $foundByIp = @{}
+                foreach ($addr in $items) {
+                    $otherName = $addr.GetAttribute('name')
+                    $otherIp = Get-HostValue -Entry $addr
+                    if ($lookForIp.ContainsKey($otherIp)) {
+                        Write-Host "[SHARED-LIST][IP-MATCH] IP=$otherIp name='$otherName' | Check column A and Location. No automatic selection."
+                        $foundByIp[$otherIp] = $true
+                    } elseif ($lookForName.ContainsKey($otherName)) {
+                        Write-Host "[SHARED-LIST][NAME-ONLY] name='$otherName' ip-netmask='$otherIp' | Check columns A and C."
+                    }
+                }
+                foreach ($missingIp in $lookForIp.Keys) {
+                    if (-not $foundByIp.ContainsKey($missingIp)) {
+                        Write-Host "[SHARED-LIST][NO-IP-MATCH] IP=$missingIp | Check Device Group, Panorama host and object type."
+                    }
+                }
+            }
+        } catch {
+            Write-Warning "[SHARED-LIST][ERROR] $($_.Exception.Message)"
+        }
+    }
+    Write-Host 'Read-only diagnosis complete. No configuration writes, commit or push.'
 }
 
 function Get-AddressTags {
     param($Item)
     $address = Get-SharedEntry -Kind address -EntryName $Item.ObjectName
-    $node = $address.SelectSingleNode('./ip-netmask')
-    if ($null -eq $node -or ($node.InnerText.Trim() -replace '/32$','') -cne $Item.Ip) {
+    $actual = Get-HostValue -Entry $address
+    if ($actual -cne $Item.Ip) {
         throw "IP mismatch for '$($Item.ObjectName)'. Expected $($Item.Ip) or its /32 equivalent."
     }
     foreach ($member in $address.SelectNodes('./tag/member')) { $member.InnerText }
 }
 
-$mode = if ($Apply) { 'APPLY' } else { 'PREVIEW' }
+$mode = if ($Diagnose) { 'DIAGNOSE' } elseif ($Apply) { 'APPLY' } else { 'PREVIEW' }
 Write-Host "[$mode] $Panorama | Shared | $($plan.Count) addresses"
 $cred = Get-Credential -UserName $Username -Message "Panorama XML API - $Panorama"
 if ($null -eq $cred) { throw 'Authentication cancelled.' }
@@ -158,6 +306,11 @@ try {
     if ($null -eq $key -or -not $key.InnerText) { throw 'Panorama did not return an API key.' }
     $apiHeaders['X-PAN-KEY'] = $key.InnerText
     $key = $auth = $cred = $null
+
+    if ($Diagnose) {
+        Show-PanDiagnosis -Targets $plan
+        return
+    }
 
     $checkedTags = @{}
     $pending = @(foreach ($item in $plan) {
