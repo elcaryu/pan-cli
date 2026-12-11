@@ -1,57 +1,97 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Preview or add one existing Shared tag per CSV row to Panorama address objects.
+    Read a CSV and add missing tags to existing Panorama Shared IPv4 addresses.
 .DESCRIPTION
-    Use a headerless UTF-8 CSV next to this file:
+    Use UTF-8, comma separated, with no header. Use one tag per address.
     name,ip,IPv4,description,group,tags,tagName
-    Example: demo_192.0.2.1,ip,192.0.2.1,description,Test1,tags,malicious
+    demo_192.0.2.1,ip,192.0.2.1,description,Test1,tags,malicious
 
-    Columns 4 and 5 are ignored. The script checks all targets in candidate config
-    before writing anything. Each tag must already exist in Objects > Tags > Shared.
-    No commit, push, registration of dynamic IP tags, or group changes.
-    Run as a script, not by dot-sourcing. Use a trusted HTTPS management hostname.
+    Columns 4 and 5 are ignored. Existing groups, descriptions and other tags are preserved.
+    Checks all targets in candidate config before writing. No commit or push.
+    Use a trusted HTTPS management hostname and run the script without dot-sourcing it.
+.PARAMETER CsvPath
+    File name, relative path from the current PowerShell directory, or absolute path.
+    Aliases include -f, -File and -CsvFile. Quote paths that contain spaces.
+    If omitted, read address-sample_malicious.csv from the script directory.
+.PARAMETER CheckCsv
+    Check the file and show the parsed objects locally without contacting Panorama.
+.PARAMETER Panorama
+    Management hostname without https:// or /api/. Default mode is online preview.
+.PARAMETER Username
+    Username to prefill in the credential prompt. Defaults to admin.
+.PARAMETER Apply
+    Add and verify missing Shared tags in candidate configuration.
 .EXAMPLE
-    .\panorama-cli.ps1 -Panorama panorama.example.com
+    .\panorama-cli.ps1 -f '.\address-sample_malicious.csv' -CheckCsv
 .EXAMPLE
-    .\panorama-cli.ps1 -Panorama panorama.example.com -Apply
+    .\panorama-cli.ps1 -Panorama panorama.example.com -f '.\address-sample_malicious.csv'
+.EXAMPLE
+    .\panorama-cli.ps1 -Panorama panorama.example.com -CsvPath 'C:\PAN-Automation\CSV Files\objects.csv' -Apply
 #>
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Online')]
 param(
-    [Parameter(Mandatory=$true)]
+    [Parameter(Mandatory=$true,ParameterSetName='Online',Position=0)]
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9.-]*$')]
     [string]$Panorama,
+
+    [Parameter(ParameterSetName='Online',Position=1)]
+    [Parameter(ParameterSetName='Local',Position=0)]
+    [Alias('f','File','CsvFile','Csv')]
+    [ValidateNotNullOrEmpty()]
     [string]$CsvPath = (Join-Path $PSScriptRoot 'address-sample_malicious.csv'),
+
+    [Parameter(ParameterSetName='Online',Position=2)]
     [string]$Username = 'admin',
-    [switch]$Apply
+
+    [Parameter(ParameterSetName='Online')]
+    [switch]$Apply,
+
+    [Parameter(Mandatory=$true,ParameterSetName='Local')]
+    [switch]$CheckCsv
 )
 $ErrorActionPreference = 'Stop'
-$uri = "https://$Panorama/api/"
+if ([string]::IsNullOrWhiteSpace($CsvPath) -or
+    -not (Test-Path -LiteralPath $CsvPath -PathType Leaf)) {
+    throw "CSV file not found. Check the path supplied with -f or -CsvPath. Input '$CsvPath'."
+}
+$csvFileInfo = Get-Item -LiteralPath $CsvPath -Force
+if ($csvFileInfo -isnot [System.IO.FileInfo]) { throw "Expected a file on disk. Input '$CsvPath'." }
+$CsvPath = $csvFileInfo.FullName
+Write-Host "[CSV] $CsvPath"
 $columns = 'ObjectName','ObjectType','Value','Description','AddressGroup','Marker','TagName','Extra'
 $rows = @(Import-Csv -LiteralPath $CsvPath -Encoding UTF8 -Header $columns)
 if ($rows.Count -eq 0) { throw 'The CSV is empty.' }
 
 # Restrict names to a safe subset for XPath. Refuse wrong formats and duplicate targets.
 $seen = @{}
+$record = 0
 $plan = foreach ($row in $rows) {
+    $record++
     $name = ([string]$row.ObjectName).Trim()
     $ip = ([string]$row.Value).Trim()
     $tag = ([string]$row.TagName).Trim()
     if ($row.ObjectType -ine 'ip' -or $row.Marker -ine 'tags' -or $row.Extra -or
         $name -notmatch '^[A-Za-z0-9_. -]{1,63}$' -or $tag -notmatch '^[A-Za-z0-9_. -]{1,127}$') {
-        throw "Invalid row for '$name'. Expected name,ip,IPv4,description,group,tags,tagName without a header."
+        throw "Invalid CSV record $record for '$name'. Expected name,ip,IPv4,description,group,tags,tagName without a header."
     }
     $ip = $ip -replace '/32$',''
     $parsed = $null
     if ($ip -notmatch '^[0-9]+(\.[0-9]+){3}$' -or
         -not [System.Net.IPAddress]::TryParse($ip,[ref]$parsed) -or $parsed.ToString() -cne $ip) {
-        throw "Expected an IPv4 host or /32 for '$name'."
+        throw "CSV record $record expected an IPv4 host or /32 for '$name'."
     }
-    if ($seen.ContainsKey($name)) { throw "Duplicate CSV object '$name'. Use one row per address." }
+    if ($seen.ContainsKey($name)) { throw "CSV record $record repeats object '$name'. Use one row per address." }
     $seen[$name] = $true
     [pscustomobject]@{ ObjectName=$name; Ip=$ip; TagName=$tag }
 }
 $plan = @($plan)
+Write-Host "[CSV] $($plan.Count) valid rows"
+if ($PSCmdlet.ParameterSetName -eq 'Local') {
+    $plan | Select-Object ObjectName, Ip, TagName
+    return
+}
+$uri = "https://$Panorama/api/"
 
 function Invoke-PanXml {
     param([hashtable]$Form, [hashtable]$Headers = @{})
