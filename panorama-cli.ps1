@@ -3,24 +3,33 @@
 .SYNOPSIS
     Import IPv4 hosts, tags and static group membership into Panorama Shared.
 .DESCRIPTION
-    Version 4. Preview by default. Only -Apply writes candidate configuration.
+    Version 5. Preview by default. Only -Apply writes candidate configuration.
     No automatic commit, push, delete or rollback. Shared scope only.
     Use a trusted management hostname. Run as a script without dot-sourcing.
-    UTF-8 CSV without a header. Use either layout:
-        name,ip,IPv4,description,staticGroup
-        name,ip,IPv4,description,staticGroup,tags,existingSharedTag
-    Sample:
-        demo_192.0.2.1,ip,192.0.2.1,"Example, host",Test1,tags,malicious
-    Leave description or group blank to omit it. Use a single host or /32.
-    One row per address name. The script preserves existing nonempty descriptions,
-    existing tags and old members. It fills blank descriptions from the CSV.
-    It stops before writing on a known name/IP conflict, group type conflict,
-    or missing requested Shared tag. Change management is not transactional.
+    UTF-8, no header, one IPv4 host per name. Use an IP or IP/32.
+    In a seven-column row, 'description' and 'tags' are field labels:
+        demo_1,ip,192.0.2.1,description,Test1,tags,malicious
+    This sets Description to Test1. It does not request a group. Existing group
+    membership stays intact. A trailing group label can be supplied explicitly:
+        demo_1,ip,192.0.2.1,description,Test1,tags,malicious,group,BlockList
+    Positional rows still work when column D is another value:
+        demo_2,ip,192.0.2.2,"Example, host",BlockList,tags,malicious
+    Five-column legacy rows always use description text and group in columns D/E:
+        demo_3,ip,192.0.2.3,Example,BlockList
+    The normal import fills empty descriptions and repairs the literal word
+    'description' on matching labeled rows. Other nonempty values are retained.
+    Existing tags and static members are retained. Known conflicts stop preflight.
+    Check the preview. A failure may leave partial changes in candidate config.
 .PARAMETER Panorama
     Hostname or IPv4 address without https:// or a path.
 .PARAMETER CsvPath
     UTF-8 input file. -f, -File, -Csv and -CsvFile are aliases.
     Defaults to address-sample_malicious.csv beside this script.
+.PARAMETER DescriptionOnly
+    Repair existing Shared addresses with the literal placeholder 'description'.
+    Requires a labeled description, an exact name and a matching IP. Already
+    correct descriptions are skipped. Other existing descriptions and missing
+    addresses stop this mode. No new objects, tag changes or group changes.
 .PARAMETER Apply
     Create missing Shared addresses and static groups and add missing values.
     Review the online preview first. Earlier changes can remain on an error.
@@ -30,6 +39,10 @@
     Inspect candidate and running records, tags and candidate groups. No writes.
 .PARAMETER SelfTest
     Run offline checks on synthetic objects. No file, credentials or network.
+.EXAMPLE
+    .\panorama-cli.ps1 -Panorama panorama.example.com -f '.\address-sample_malicious.csv' -DescriptionOnly
+.EXAMPLE
+    .\panorama-cli.ps1 -Panorama panorama.example.com -f '.\address-sample_malicious.csv' -DescriptionOnly -Apply
 .EXAMPLE
     .\panorama-cli.ps1 -SelfTest
 .EXAMPLE
@@ -62,6 +75,9 @@ param(
     [Parameter(ParameterSetName='Online')]
     [switch]$Diagnose,
 
+    [Parameter(ParameterSetName='Online')]
+    [switch]$DescriptionOnly,
+
     [Parameter(Mandatory=$true,ParameterSetName='Local')]
     [switch]$CheckCsv,
 
@@ -71,7 +87,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $runMode = $PSCmdlet.ParameterSetName
 if ($Diagnose -and $Apply) { throw 'Run -Diagnose separately from -Apply.' }
-$columns = 'ObjectName','ObjectType','Value','Description','AddressGroup','Marker','TagName','Extra'
+if ($Diagnose -and $DescriptionOnly) { throw 'Run -Diagnose separately from -DescriptionOnly.' }
+$columns = 'ObjectName','ObjectType','Value','FieldD','FieldE','Marker','TagName','GroupLabel','GroupValue','Extra'
 
 function ConvertTo-PanRows {
     param([object[]]$Records)
@@ -84,15 +101,31 @@ function ConvertTo-PanRows {
         $n++
         $name = ([string]$row.ObjectName).Trim()
         $ip = ([string]$row.Value).Trim() -replace '/32$',''
-        $desc = ([string]$row.Description).Trim()
-        $group = ([string]$row.AddressGroup).Trim()
+        $fieldD = ([string]$row.FieldD).Trim()
+        $fieldE = ([string]$row.FieldE).Trim()
         $marker = ([string]$row.Marker).Trim()
         $tag = ([string]$row.TagName).Trim()
+        $groupLabel = ([string]$row.GroupLabel).Trim()
+        $groupValue = ([string]$row.GroupValue).Trim()
+        # The second pair (tags,VALUE) distinguishes a labeled row from the 5-field legacy CSV.
+        $labeled = ($fieldD -ieq 'description' -and $marker -ieq 'tags')
+        if ($labeled) {
+            $desc = $fieldE
+            $group = $groupValue
+            if (-not $desc -or (($groupLabel -or $groupValue) -and
+                ($groupLabel -ine 'group' -or -not $groupValue))) {
+                throw "CSV record $n requires description,VALUE,tags,TAG and an optional group,GROUP pair."
+            }
+        } else {
+            if ($groupLabel -or $groupValue) { throw "CSV record $n has unexpected trailing fields." }
+            $desc = $fieldD
+            $group = $fieldE
+        }
         if (([string]$row.ObjectType).Trim() -ine 'ip' -or $row.Extra -or
             $name -notmatch '^[A-Za-z0-9_. -]{1,63}$' -or
             ($group -and $group -notmatch '^[A-Za-z0-9_. -]{1,63}$') -or
             (($marker -or $tag) -and ($marker -ine 'tags' -or $tag -notmatch '^[A-Za-z0-9_. -]{1,127}$'))) {
-            throw "CSV record $n has invalid fields. Use name,ip,IPv4,description,group[,tags,tagName] with no header."
+            throw "CSV record $n has invalid fields. Check the headerless CSV examples in Get-Help .\panorama-cli.ps1 -Examples."
         }
         if ($desc.Length -gt 1023 -or $desc -match '[\x00-\x1F\x7F]') {
             throw "CSV record $n requires a single-line description of up to 1023 characters."
@@ -117,7 +150,7 @@ function ConvertTo-PanRows {
             }
             $tagNames[$tag] = $tag
         }
-        [pscustomobject]@{ ObjectName=$name; Ip=$ip; Description=$desc; AddressGroup=$group; TagName=$tag }
+        [pscustomobject]@{ ObjectName=$name; Ip=$ip; Description=$desc; AddressGroup=$group; TagName=$tag; Labeled=$labeled; RepairOnly=$false }
     }
     foreach ($g in $groupNames.psbase.Keys) {
         if ($names.ContainsKey($g)) { throw "CSV name '$g' is used for both an address and a group." }
@@ -136,8 +169,14 @@ function Invoke-PanXml {
         [xml]$doc = Invoke-TestTransport -Form $Form
     } else {
         if ($runMode -ne 'Online') { throw 'Network access disabled in this mode.' }
-        if ($Form['action'] -eq 'set' -and (-not $Apply -or $Diagnose)) {
-            throw 'Unexpected write request in a read-only mode.'
+        if ($Form['type'] -eq 'config' -and $Form['action'] -notin @('get','show')) {
+            if (-not $Apply -or $Diagnose) { throw 'Unexpected write request in a read-only mode.' }
+            if ($Form['action'] -notin @('set','edit')) { throw 'Unexpected configuration operation.' }
+            if ($DescriptionOnly -and $Form['action'] -ne 'edit') { throw 'Only a description edit is allowed.' }
+            if ($Form['action'] -eq 'edit' -and
+                $Form['xpath'] -cnotmatch "^/config/shared/address/entry\[@name='[A-Za-z0-9_. -]{1,63}'\]/description$") {
+                throw 'Refusing to edit outside a Shared address description.'
+            }
         }
         $request = @{
             Uri = $uri
@@ -284,7 +323,10 @@ function Show-PanDiagnosis {
                 foreach ($m in $read.Entry.SelectNodes('./tag/member')) {
                     if ($m.InnerText -ieq $targetTag) { $hasTag = $true }
                 }
-                Write-Host "[$label][MATCH] '$targetName' | IP=$actual tag='$targetTag' present=$hasTag | $($read.Info)"
+                $descNode = $read.Entry.SelectSingleNode('./description')
+                $actualDesc = if ($null -ne $descNode) { $descNode.InnerText } else { '' }
+                $descStatus = if (-not $target.Description) { 'not-requested' } elseif ($actualDesc -ceq $target.Description) { 'MATCH' } else { 'DIFFERENT' }
+                Write-Host "[$label][MATCH] '$targetName' | IP=$actual description=$descStatus tag='$targetTag' present=$hasTag | $($read.Info)"
             } catch {
                 Write-Warning "[$label][ERROR] '$targetName' | $($_.Exception.Message)"
             }
@@ -323,7 +365,7 @@ function Show-PanDiagnosis {
     Write-Host 'Read-only diagnosis complete. No configuration writes, commit or push.'
 }
 
-# Build additive XML fragments only. Re-read before writing and verify by name after each write.
+# Add objects and members with set. Replace only a known placeholder via the description leaf.
 function Get-AddressPlan {
     param($Row)
     $name = $Row.ObjectName
@@ -333,8 +375,10 @@ function Get-AddressPlan {
     $body = ''
     $previous = @()
     $oldDesc = ''
+    $editXml = ''
     $mode = 'UPDATE'
     if ($null -eq $current) {
+        if ($Row.RepairOnly) { throw "Shared address '$name' is missing. Description-only mode never creates addresses." }
         if ($null -ne (Get-CandidateEntry -Kind address-group -EntryName $name)) {
             throw "Address name '$name' already belongs to a Shared address group."
         }
@@ -351,7 +395,15 @@ function Get-AddressPlan {
     }
     $expectedDesc = $oldDesc
     $details = @()
-    if ($desc -and -not $oldDesc) {
+    $repair = ($Row.Labeled -and $desc -and $oldDesc -ceq 'description' -and $oldDesc -cne $desc)
+    if ($Row.RepairOnly -and -not $repair -and $oldDesc -cne $desc) {
+        throw "Shared address '$name' does not have the expected placeholder. Its description will not be overwritten."
+    }
+    if ($repair) {
+        $editXml = "<description>$(ConvertTo-PanXmlText $desc)</description>"
+        $expectedDesc = $desc
+        $details += "description='$oldDesc' -> '$desc'"
+    } elseif ($desc -and -not $oldDesc) {
         $body += "<description>$(ConvertTo-PanXmlText $desc)</description>"
         $expectedDesc = $desc
         $details += "description='$desc'"
@@ -363,10 +415,13 @@ function Get-AddressPlan {
         $body += "<tag><member>$(ConvertTo-PanXmlText $tag)</member></tag>"
         $details += "tag='$tag'"
     }
-    if (-not $body) { $mode = 'SKIP' }
+    if (-not $body -and -not $editXml) {
+        $mode = 'SKIP'
+        if ($Row.RepairOnly) { $details += "description already '$desc'" }
+    }
     [pscustomobject]@{
         Kind='address'; Name=$name; Mode=$mode; Body=$body; Source=$Row
-        Before=$previous; Description=$expectedDesc
+        Before=$previous; Description=$expectedDesc; OldDescription=$oldDesc; EditXml=$editXml
         Detail=("IP=$($Row.Ip) " + ($details -join ' '))
     }
 }
@@ -398,7 +453,7 @@ function Get-GroupPlan {
     } else { $mode = 'SKIP' }
     [pscustomobject]@{
         Kind='address-group'; Name=$name; Mode=$mode; Body=$body; Source=$GroupSpec
-        Before=$previous; Detail="newMembers=$($missing.Count) [$($missing -join ', ')]"
+        Before=$previous; EditXml=''; OldDescription=''; Detail="newMembers=$($missing.Count) [$($missing -join ', ')]"
     }
 }
 
@@ -457,15 +512,57 @@ function Confirm-PanChange {
     }
 }
 
+function Get-ChangeForms {
+    param($Change)
+    $name = $Change.Name
+    if ($Change.EditXml) {
+        @{
+            type='config'
+            action='edit'
+            xpath="/config/shared/address/entry[@name='$name']/description"
+            element=$Change.EditXml
+        }
+    }
+    if ($Change.Body) {
+        @{
+            type='config'
+            action='set'
+            xpath="/config/shared/$($Change.Kind)"
+            element=("<entry name='{0}'>{1}</entry>" -f (ConvertTo-PanXmlText $name), $Change.Body)
+        }
+    }
+}
+
 function Invoke-PanImport {
-    param([object[]]$Rows, [switch]$WriteChanges)
+    param([object[]]$Rows, [switch]$WriteChanges, [switch]$RepairOnly)
+    if ($RepairOnly) {
+        Write-Host '[SCOPE] Existing Shared address descriptions only.'
+        # Omit requested tags and groups entirely. Only check and edit the description.
+        $Rows = @(foreach ($sourceRow in $Rows) {
+            if (-not $sourceRow.Labeled -or -not $sourceRow.Description) {
+                throw "Description-only mode requires description,VALUE,tags,TAG for '$($sourceRow.ObjectName)'."
+            }
+            [pscustomobject]@{
+                ObjectName=$sourceRow.ObjectName; Ip=$sourceRow.Ip; Description=$sourceRow.Description
+                AddressGroup=''; TagName=''; Labeled=$true; RepairOnly=$true
+            }
+        })
+    }
     $changes = @(New-ImportPlan -Rows $Rows)
     foreach ($c in $changes) {
         Write-Host "[$($c.Mode)][$($c.Kind)] '$($c.Name)' $($c.Detail)"
     }
     $pending = @($changes | Where-Object { $_.Mode -ne 'SKIP' })
+    $plannedWrites = 0
+    foreach ($c in $pending) {
+        $requests = @(Get-ChangeForms -Change $c)
+        if ($RepairOnly -and ($requests.Count -ne 1 -or $requests[0].action -cne 'edit')) {
+            throw 'Unexpected plan for description-only mode.'
+        }
+        $plannedWrites += $requests.Count
+    }
     if (-not $WriteChanges) {
-        Write-Host "[PREVIEW] $($pending.Count) planned writes. No changes made."
+        Write-Host "[PREVIEW] $plannedWrites planned writes. No changes made."
         return
     }
     $attempted = 0
@@ -482,19 +579,18 @@ function Invoke-PanImport {
                 Write-Host "[SKIP] '$name' is already current."
                 continue
             }
-            if ($fresh.Mode -cne $c.Mode -or $fresh.Body -cne $c.Body) {
+            if ($fresh.Mode -cne $c.Mode -or $fresh.Body -cne $c.Body -or
+                $fresh.EditXml -cne $c.EditXml -or $fresh.OldDescription -cne $c.OldDescription) {
                 throw "Candidate configuration changed for '$name'. Preview again."
             }
-            $form = @{
-                type='config'
-                action='set'
-                xpath="/config/shared/$($fresh.Kind)"
-                element=("<entry name='{0}'>{1}</entry>" -f (ConvertTo-PanXmlText $name), $fresh.Body)
+            $forms = @(Get-ChangeForms -Change $fresh)
+            foreach ($form in $forms) {
+                if ($RepairOnly -and $form.action -cne 'edit') { throw 'Unexpected write in description-only mode.' }
+                $attempted++
+                $null = Invoke-PanXml -Form $form -Headers $apiHeaders
             }
-            $attempted++
-            $null = Invoke-PanXml -Form $form -Headers $apiHeaders
             Confirm-PanChange -Change $fresh
-            $verified++
+            $verified += $forms.Count
             Write-Host "[VERIFIED][$($fresh.Kind)] '$name'"
         }
     } catch {
@@ -516,6 +612,17 @@ function Invoke-TestTransport {
     if ($Form.action -eq 'get') {
         if ($null -eq $node) { return '<response status="success" code="7"><result/></response>' }
         return ('<response status="success" code="19"><result>' + $node.OuterXml + '</result></response>')
+    }
+    if ($Form.action -eq 'edit') {
+        [xml]$replacement = $Form.element
+        if ($null -eq $node -or $node.LocalName -cne 'description' -or
+            $node.InnerText -cne 'description' -or $replacement.DocumentElement.LocalName -cne 'description' -or
+            $Form.xpath -cnotmatch "^/config/shared/address/entry\[@name='[A-Za-z0-9_. -]{1,63}'\]/description$") {
+            throw 'Unexpected description edit in test.'
+        }
+        $node.InnerText = $replacement.DocumentElement.InnerText
+        $testStore.Writes++
+        return '<response status="success" code="20"><msg>ok</msg></response>'
     }
     if ($Form.action -ne 'set' -or $null -eq $node -or
         $Form.xpath -notin @('/config/shared/address','/config/shared/address-group')) {
@@ -550,7 +657,7 @@ function Invoke-OfflineTest {
     }
     $csvText = @(
         'demo_1,ip,192.0.2.1,"A & B, <test>",Test1,tags,malicious'
-        'demo_2,ip,192.0.2.2/32,description,Test1,tags,malicious'
+        'demo_2,ip,192.0.2.2/32,second host,Test1,tags,malicious'
     )
     $records = @($csvText | ConvertFrom-Csv -Header $columns)
     $items = @(ConvertTo-PanRows -Records $records)
@@ -592,7 +699,69 @@ function Invoke-OfflineTest {
     $fiveRows = @(ConvertTo-PanRows -Records $five)
     Invoke-PanImport -Rows $fiveRows -WriteChanges
     if ($testStore.Writes -ne ($startCount + 3)) { throw 'Five-column CSV test failed.' }
-    Write-Host '[SELFTEST PASS] Offline only. CSV, create, re-run, merge and conflict tests passed.'
+
+    # Regression for the headerless description,VALUE,tags,TAG layout.
+    $pairs = @(
+        'demo_1,ip,192.0.2.1,description,Test1,tags,malicious'
+        'demo_2,ip,192.0.2.2/32,description,Test1,tags,malicious'
+    )
+    $pairRecords = @($pairs | ConvertFrom-Csv -Header $columns)
+    $repairRows = @(ConvertTo-PanRows -Records $pairRecords)
+    if ($repairRows.Count -ne 2) { throw 'Labeled CSV row count failed.' }
+    foreach ($item in $repairRows) {
+        if ($item.Description -cne 'Test1' -or $item.AddressGroup -or
+            $item.TagName -cne 'malicious' -or -not $item.Labeled) { throw 'Labeled CSV mapping failed.' }
+    }
+    $testStore.Writes = 0
+    $testStore.Tree = [xml]'<config><shared><tag><entry name="malicious"/></tag><address/><address-group/></shared></config>'
+    $blocked = $false
+    try { Invoke-PanImport -Rows $repairRows -RepairOnly -WriteChanges }
+    catch { if ($_.Exception.Message -notlike '*is missing*') { throw }; $blocked = $true }
+    if (-not $blocked -or $testStore.Writes -ne 0) { throw 'Repair created a missing address.' }
+    Invoke-PanImport -Rows $repairRows -WriteChanges
+    Invoke-PanImport -Rows $repairRows -WriteChanges
+    if ($testStore.Writes -ne 2 -or
+        $testStore.Tree.SelectNodes('/config/shared/address/entry/description[text()="Test1"]').Count -ne 2 -or
+        $testStore.Tree.SelectNodes('/config/shared/address/entry/tag/member[text()="malicious"]').Count -ne 2 -or
+        $testStore.Tree.SelectNodes('/config/shared/address-group/entry').Count -ne 0) {
+        throw 'Labeled creation or repeat import failed.'
+    }
+
+    # Simulate a previous import. A custom value on the second address must block both writes.
+    $testStore.Writes = 0
+    $testStore.Tree = [xml]'<config><shared><tag><entry name="malicious"/></tag><address><entry name="demo_1"><ip-netmask>192.0.2.1/32</ip-netmask><description>description</description><tag><member>old</member><member>malicious</member></tag></entry><entry name="demo_2"><ip-netmask>192.0.2.2</ip-netmask><description>Keep</description><tag><member>malicious</member></tag></entry></address><address-group><entry name="Test1"><static><member>demo_1</member><member>demo_2</member></static></entry></address-group></shared></config>'
+    $blocked = $false
+    try { Invoke-PanImport -Rows $repairRows -RepairOnly -WriteChanges }
+    catch { if ($_.Exception.Message -notlike '*expected placeholder*') { throw }; $blocked = $true }
+    if (-not $blocked -or $testStore.Writes -ne 0) { throw 'Repair failed to protect an unrelated description.' }
+    $second = $testStore.Tree.SelectSingleNode('/config/shared/address/entry[@name="demo_2"]/description')
+    $second.InnerText = 'description'
+    $beforeXml = $testStore.Tree.OuterXml
+    $wantedXml = $beforeXml.Replace('<description>description</description>','<description>Test1</description>')
+    Invoke-PanImport -Rows $repairRows -RepairOnly
+    if ($testStore.Writes -ne 0 -or $testStore.Tree.OuterXml -cne $beforeXml) { throw 'Repair preview wrote changes.' }
+    Invoke-PanImport -Rows $repairRows -RepairOnly -WriteChanges
+    Invoke-PanImport -Rows $repairRows -RepairOnly -WriteChanges
+    if ($testStore.Writes -ne 2 -or $testStore.Tree.OuterXml -cne $wantedXml) {
+        throw 'Repair failed, repeated a write or modified another field.'
+    }
+    $testStore.Tree = [xml]$beforeXml
+    Invoke-PanImport -Rows $repairRows -WriteChanges
+    if ($testStore.Writes -ne 4 -or $testStore.Tree.OuterXml -cne $wantedXml) { throw 'Normal import repair failed.' }
+
+    # Exercise an escaped description, a missing tag and an explicitly named group.
+    $more = @('demo_1,ip,192.0.2.1,description,"A & B, <test>",tags,malicious,group,BlockList' | ConvertFrom-Csv -Header $columns)
+    $moreRows = @(ConvertTo-PanRows -Records $more)
+    $testStore.Tree = [xml]'<config><shared><tag><entry name="malicious"/></tag><address><entry name="demo_1"><ip-netmask>192.0.2.1/32</ip-netmask><description>description</description><tag><member>old</member></tag></entry></address><address-group/></shared></config>'
+    $testStore.Writes = 0
+    Invoke-PanImport -Rows $moreRows -WriteChanges
+    if ($testStore.Writes -ne 3 -or
+        $testStore.Tree.SelectSingleNode('/config/shared/address/entry/description').InnerText -cne 'A & B, <test>' -or
+        $testStore.Tree.SelectNodes('/config/shared/address/entry/tag/member').Count -ne 2 -or
+        $testStore.Tree.SelectNodes('/config/shared/address-group/entry[@name="BlockList"]/static/member[text()="demo_1"]').Count -ne 1) {
+        throw 'Escaped description, tag or explicit group test failed.'
+    }
+    Write-Host '[SELFTEST PASS] Offline only. CSV, create, description repair, re-run, merge and conflict tests passed.'
 }
 
 $apiHeaders = @{}
@@ -636,7 +805,7 @@ try {
         Show-PanDiagnosis -Targets $plan
         return
     }
-    Invoke-PanImport -Rows $plan -WriteChanges:$Apply
+    Invoke-PanImport -Rows $plan -WriteChanges:$Apply -RepairOnly:$DescriptionOnly
 } finally {
     $apiHeaders.Clear()
     $key = $auth = $cred = $null
